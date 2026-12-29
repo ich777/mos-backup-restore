@@ -1,0 +1,208 @@
+#!/bin/bash
+
+BACKUP_SETTINGS="/boot/optional/plugins/backup/settings.json"
+VM_SETTINGS="/boot/config/vm.json"
+PLG_VERSION=$(jq -r '.tag' /boot/optional/plugins/backup-restore/template.json 2>/dev/null)
+
+case "$1" in
+  --status)
+    APPDATA_RUNNING=false
+    LIBVIRT_RUNNING=false
+    BACKUP_RUNNING=false
+
+    if [ -f "/var/run/mos-backup-restore-appdata.pid" ] && kill -0 "$(cat "/var/run/mos-backup-restore-appdata.pid")" 2>/dev/null ; then
+      APPDATA_RUNNING=true
+    else
+      rm -f "/var/run/mos-backup-restore-appdata.pid" 2>/dev/null
+    fi
+
+    if [ -f "/var/run/mos-backup-restore-libvirt.pid" ] && kill -0 "$(cat "/var/run/mos-backup-restore-libvirt.pid")" 2>/dev/null ; then
+      LIBVIRT_RUNNING=true
+    else
+      rm -f "/var/run/mos-backup-restore-libvirt.pid" 2>/dev/null
+    fi
+
+    for TYPE in boot appdata libvirt ; do
+      if [ -f "/var/run/mos-backup-${TYPE}.pid" ] && kill -0 "$(cat "/var/run/mos-backup-${TYPE}.pid")" 2>/dev/null ; then
+        BACKUP_RUNNING=true
+      fi
+    done
+
+    echo "{\"appdata\": ${APPDATA_RUNNING}, \"libvirt\": ${LIBVIRT_RUNNING}, \"backup_running\": ${BACKUP_RUNNING}}"
+    ;;
+
+  --backup-info)
+    CONFIG_FOUND=false
+    APPDATA_DEST=""
+    APPDATA_SOURCE=""
+    LIBVIRT_DEST=""
+    LIBVIRT_SOURCE=""
+    APPDATA_DEST_EXISTS=false
+    LIBVIRT_DEST_EXISTS=false
+
+    if [ -f "$BACKUP_SETTINGS" ] ; then
+      CONFIG_FOUND=true
+      APPDATA_DEST=$(jq -r '.appdata.destination // empty' "$BACKUP_SETTINGS")
+      LIBVIRT_DEST=$(jq -r '.libvirt.destination // empty' "$BACKUP_SETTINGS")
+      LIBVIRT_SOURCE=$(jq -r '.directory // empty' "$VM_SETTINGS" 2>/dev/null)
+      APPDATA_SOURCE=$(jq -r '.appdata // empty' "/boot/config/docker.json" 2>/dev/null)
+      [ -d "$APPDATA_DEST" ] && APPDATA_DEST_EXISTS=true
+      [ -d "$LIBVIRT_DEST" ] && LIBVIRT_DEST_EXISTS=true
+    fi
+
+    jq -n \
+      --argjson config_found "$CONFIG_FOUND" \
+      --arg appdata_destination "$APPDATA_DEST" \
+      --arg appdata_source "$APPDATA_SOURCE" \
+      --argjson appdata_destination_exists "$APPDATA_DEST_EXISTS" \
+      --arg libvirt_destination "$LIBVIRT_DEST" \
+      --arg libvirt_source "$LIBVIRT_SOURCE" \
+      --argjson libvirt_destination_exists "$LIBVIRT_DEST_EXISTS" \
+      '{config_found: $config_found, appdata_destination: $appdata_destination, appdata_source: $appdata_source, appdata_destination_exists: $appdata_destination_exists, libvirt_destination: $libvirt_destination, libvirt_source: $libvirt_source, libvirt_destination_exists: $libvirt_destination_exists}'
+    ;;
+
+  --list-dates)
+    DEST="$2"
+
+    if [ -z "$DEST" ] || [ ! -d "$DEST" ] ; then
+      echo "[]"
+      exit 0
+    fi
+
+    find "$DEST" -maxdepth 1 -type d ! -name '.' -printf '%f\n' 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort -r | jq -R . | jq -s -c '.'
+    ;;
+
+  --list-appdata-archives)
+    DEST="$2"
+    DATE="$3"
+
+    if [ -z "$DEST" ] || [ -z "$DATE" ] || [ ! -d "$DEST/$DATE" ] ; then
+      echo "[]"
+      exit 0
+    fi
+
+    while IFS= read -r FILE ; do
+      NAME="${FILE##*/}"
+      SIZE=$(stat -c '%s' "$FILE" 2>/dev/null)
+      printf '%s\t%s\n' "$NAME" "${SIZE:-0}"
+    done < <(find "$DEST/$DATE" -maxdepth 1 -type f \( -name '*.tar' -o -name '*.tar.gz' \) 2>/dev/null | sort) | \
+      jq -Rs 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], size: (.[1] | tonumber)})'
+    ;;
+
+  --list-libvirt-archives)
+    DEST="$2"
+
+    if [ -z "$DEST" ] || [ ! -d "$DEST" ] ; then
+      echo "[]"
+      exit 0
+    fi
+
+    while IFS= read -r FILE ; do
+      NAME="${FILE##*/}"
+      SIZE=$(stat -c '%s' "$FILE" 2>/dev/null)
+      printf '%s\t%s\n' "$NAME" "${SIZE:-0}"
+    done < <(find "$DEST" -maxdepth 1 -type f -name 'libvirt-backup-*.tar*' 2>/dev/null | sort -r) | \
+      jq -Rs 'split("\n") | map(select(length > 0)) | map(split("\t")) | map({name: .[0], size: (.[1] | tonumber)})'
+    ;;
+
+  --progress)
+    APPSTATE=$(cat "/var/run/mos-backup-restore-appdata.state" 2>/dev/null || echo null)
+    LIBSTATE=$(cat "/var/run/mos-backup-restore-libvirt.state" 2>/dev/null || echo null)
+    jq -n --argjson appdata "$APPSTATE" --argjson libvirt "$LIBSTATE" \
+      '{appdata: $appdata, libvirt: $libvirt}'
+    ;;
+
+  --log)
+    case "$2" in
+      appdata|libvirt)
+        tail -n 300 "/var/run/mos-backup-restore-${2}.log" 2>/dev/null
+        ;;
+      *)
+        echo "invalid restore type"
+        exit 1
+        ;;
+    esac
+    ;;
+
+  --free-space)
+    PATH_CHECK="$2"
+
+    if [ -z "$PATH_CHECK" ] || [ ! -d "$PATH_CHECK" ] ; then
+      echo "-1"
+      exit 0
+    fi
+
+    df -B1 --output=avail "$PATH_CHECK" 2>/dev/null | tail -n 1 | tr -d ' '
+    ;;
+
+  --dir-containers)
+    SOURCE=$(jq -r '.appdata // empty' "/boot/config/docker.json" 2>/dev/null)
+
+    if [ -z "$SOURCE" ] || [ ! -d "$SOURCE" ] ; then
+      echo "{}"
+      exit 0
+    fi
+
+    RUNNING_IDS=$(docker ps -q 2>/dev/null)
+    if [ -z "$RUNNING_IDS" ] ; then
+      echo "{}"
+      exit 0
+    fi
+
+    for CID in $RUNNING_IDS ; do
+      CNAME=$(docker inspect --format '{{.Name}}' "$CID" 2>/dev/null | sed 's|^/||')
+      [ -z "$CNAME" ] && continue
+      MOUNTS=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$CID" 2>/dev/null)
+      while IFS= read -r MOUNT_PATH ; do
+        [ -z "$MOUNT_PATH" ] && continue
+        if [[ "$MOUNT_PATH" == "${SOURCE}/"* ]] ; then
+          DIR_NAME="${MOUNT_PATH#${SOURCE}/}"
+          DIR_NAME="${DIR_NAME%%/*}"
+          [ ! -z "$DIR_NAME" ] && printf '%s\t%s\n' "$DIR_NAME" "$CNAME"
+        fi
+      done <<< "$MOUNTS"
+    done | jq -Rs 'split("\n") | map(select(length > 0)) | map(split("\t")) | reduce .[] as [$dir, $name] ({}; .[$dir] = ((.[$dir] // []) + [$name]))'
+    ;;
+
+  --restore-appdata)
+    source "/boot/optional/plugins/backup-restore/${PLG_VERSION}/functions"
+
+    DEST=""
+    DATE=""
+    KEEP_OLD="true"
+    ARCHIVES=()
+    shift
+    while [ $# -gt 0 ] ; do
+      case "$1" in
+        --destination) DEST="$2"; shift 2 ;;
+        --date) DATE="$2"; shift 2 ;;
+        --archive) ARCHIVES+=("$2"); shift 2 ;;
+        --keep-old) KEEP_OLD="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+
+    [ ${#ARCHIVES[@]} -eq 0 ] && echo '{"error": "No archives selected"}' && exit 1
+    run_restore_appdata "$DEST" "$DATE" "$KEEP_OLD" "${ARCHIVES[@]}"
+    ;;
+
+  --restore-libvirt)
+    source "/boot/optional/plugins/backup-restore/${PLG_VERSION}/functions"
+
+    DEST=""
+    KEEP_OLD="true"
+    ARCHIVES=()
+    shift
+    while [ $# -gt 0 ] ; do
+      case "$1" in
+        --destination) DEST="$2"; shift 2 ;;
+        --archive) ARCHIVES+=("$2"); shift 2 ;;
+        --keep-old) KEEP_OLD="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+
+    [ ${#ARCHIVES[@]} -ne 1 ] && echo '{"error": "Exactly one libvirt archive must be selected"}' && exit 1
+    run_restore_libvirt "$DEST" "$KEEP_OLD" "${ARCHIVES[@]}"
+    ;;
+esac

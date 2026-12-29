@@ -1,0 +1,423 @@
+#!/bin/bash
+
+BACKUP_PLG_DIR="/boot/optional/plugins/backup"
+
+get_pid_file() {
+  echo "/var/run/mos-backup-restore-${1}.pid"
+}
+
+get_state_file() {
+  echo "/var/run/mos-backup-restore-${1}.state"
+}
+
+get_log_file() {
+  echo "/var/run/mos-backup-restore-${1}.log"
+}
+
+# Append a line to the log, kept in tmpfs and rewritten on every run
+log_line() {
+  printf '%s %s\n' "$(date '+%F %T')" "$2" >> "$(get_log_file "$1")"
+}
+
+# Write progress state as JSON, atomic via temp file
+write_state() {
+  local TYPE="$1"
+  local JSON="$2"
+  local STATE_FILE=$(get_state_file "$TYPE")
+  printf '%s\n' "$JSON" > "${STATE_FILE}.tmp"
+  mv "${STATE_FILE}.tmp" "$STATE_FILE"
+}
+
+state_json() {
+  jq -cn \
+    --arg status "$1" \
+    --argjson done "$2" \
+    --argjson current "$3" \
+    --argjson total "$4" \
+    --arg current_archive "$5" \
+    --argjson errors "$6" \
+    --arg started "$7" \
+    --arg finished "$8" \
+    '{status: $status, done: $done, current: $current, total: $total, current_archive: $current_archive, errors: $errors, started: $started, finished: $finished}'
+}
+
+# Lock function, including check if process is already running for restore type
+create_lock() {
+  local TYPE="$1"
+  local PID_FILE=$(get_pid_file "$TYPE")
+  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null ; then
+    return 1
+  fi
+  echo "${BASHPID:-$$}" > "$PID_FILE"
+  trap "rm -f '$PID_FILE'" EXIT
+  return 0
+}
+
+# Check if a mos-backup backup is currently running
+backup_is_running() {
+  local TYPE
+  for TYPE in boot appdata libvirt ; do
+    local PID_FILE="/var/run/mos-backup-${TYPE}.pid"
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null ; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Validate a single archive name, must be a plain file in the backup destination
+validate_archive_name() {
+  local NAME="$1"
+  case "$NAME" in
+    ""|*/*|..|.) return 1 ;;
+  esac
+  case "$NAME" in
+    *.tar|*.tar.gz) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Verify archive integrity and that all entries are relative without ..
+verify_archive() {
+  local FILE="$1"
+  local ENTRIES=$(tar -tf "$FILE" 2>/dev/null)
+  [ -z "$ENTRIES" ] && return 1
+  printf '%s\n' "$ENTRIES" | grep -q -E '^/|(^|/)\.\.(/|$)' && return 1
+  return 0
+}
+
+# Check if a path is used as a mount point
+is_mount_point() {
+  local PATH_CHECK="$1"
+  awk -v P="$PATH_CHECK" '$2 == P { FOUND=1 } END { exit !FOUND }' /proc/mounts
+}
+
+# Abort helper, records the failure in the state file
+abort_state() {
+  local TYPE="$1"
+  local STARTED="$2"
+  local TOTAL="$3"
+  local MESSAGE="$4"
+  local ERRORS=$(jq -cn --arg m "$MESSAGE" '[$m]')
+  log_line "$TYPE" "ABORT: ${MESSAGE}"
+  write_state "$TYPE" "$(state_json "failed" 0 0 "$TOTAL" "" "$ERRORS" "$STARTED" "$(date +%FT%T)")"
+}
+
+# Appdata restore function
+run_restore_appdata() {
+  local DEST="$1"
+  local DATE="$2"
+  local KEEP_OLD="$3"
+  shift 3
+  local ARCHIVES=("$@")
+
+  # Abort before backgrounding when a restore is already running or a backup would conflict
+  if ! create_lock "appdata" ; then
+    echo '{"error": "Appdata restore already running"}'
+    return 1
+  fi
+  rm -f "$(get_pid_file "appdata")"
+  trap - EXIT
+
+  if backup_is_running ; then
+    echo '{"error": "A mos-backup backup is running, wait for it to finish"}'
+    return 1
+  fi
+
+  local SOURCE=$(jq -r '.appdata // empty' /boot/config/docker.json)
+  if [ -z "$SOURCE" ] || [ ! -d "$SOURCE" ] ; then
+    echo '{"error": "Appdata source not available"}'
+    return 1
+  fi
+
+  local EXPECTED_DEST=$(jq -r '.appdata.destination // empty' "$BACKUP_PLG_DIR/settings.json")
+  if [ -z "$DEST" ] || [ "$DEST" != "$EXPECTED_DEST" ] ; then
+    echo '{"error": "Restore destination does not match mos-backup settings"}'
+    return 1
+  fi
+
+  (
+    if ! create_lock "appdata" ; then
+      exit 1
+    fi
+
+    local TIMESTAMP=$(date +%Y-%m-%d_%H-%M-%S)
+    local STARTED=$(date +%FT%T)
+    local TOTAL=${#ARCHIVES[@]}
+    local DONE=0
+    local CURRENT=0
+    local ERRORS="[]"
+    local ARCHIVE TOP_FILE ENTRIES FIRST ENTRY
+
+    write_state "appdata" "$(state_json "running" 0 0 "$TOTAL" "" "[]" "$STARTED" "")"
+    : > "$(get_log_file "appdata")"
+    log_line "appdata" "Appdata restore started: date=${DATE} keep_old=${KEEP_OLD} archives=${TOTAL}"
+    log_line "appdata" "Target source: ${SOURCE}"
+    log_line "appdata" "Backup location: ${DEST} date ${DATE}"
+
+    if ! printf '%s' "$DATE" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' ; then
+      abort_state "appdata" "$STARTED" "$TOTAL" "Invalid backup date: ${DATE}"
+      exit 1
+    fi
+
+    local BASE_DIR="${DEST}/${DATE}"
+    if [ ! -d "$BASE_DIR" ] ; then
+      abort_state "appdata" "$STARTED" "$TOTAL" "Backup directory ${DATE} not found"
+      exit 1
+    fi
+
+    # Verify every archive before anything gets deleted
+    for ARCHIVE in "${ARCHIVES[@]}" ; do
+      CURRENT=$((CURRENT + 1))
+      write_state "appdata" "$(state_json "running" "$DONE" "$CURRENT" "$TOTAL" "verify: ${ARCHIVE}" "$ERRORS" "$STARTED" "")"
+
+      if ! validate_archive_name "$ARCHIVE" ; then
+        abort_state "appdata" "$STARTED" "$TOTAL" "Invalid archive name: ${ARCHIVE}"
+        exit 1
+      fi
+
+      TOP_FILE="${ARCHIVE%.tar.gz}"
+      TOP_FILE="${TOP_FILE%.tar}"
+      if [ -z "$TOP_FILE" ] || [ "$TOP_FILE" = "." ] ; then
+        abort_state "appdata" "$STARTED" "$TOTAL" "Invalid archive name: ${ARCHIVE}"
+        exit 1
+      fi
+
+      local FILE="${BASE_DIR}/${ARCHIVE}"
+      if [ ! -f "$FILE" ] ; then
+        abort_state "appdata" "$STARTED" "$TOTAL" "Archive not found: ${ARCHIVE}"
+        exit 1
+      fi
+
+      if ! verify_archive "$FILE" ; then
+        abort_state "appdata" "$STARTED" "$TOTAL" "Archive failed verification: ${ARCHIVE}"
+        exit 1
+      fi
+
+      # All entries must live under the expected top level directory
+      ENTRIES=$(tar -tf "$FILE" 2>/dev/null)
+      FIRST=$(printf '%s\n' "$ENTRIES" | grep -v '^$' | head -n 1)
+      if [ "$FIRST" != "${TOP_FILE}" ] && [ "$FIRST" != "${TOP_FILE}/" ] ; then
+        abort_state "appdata" "$STARTED" "$TOTAL" "Archive has unexpected content: ${ARCHIVE}"
+        exit 1
+      fi
+      while IFS= read -r ENTRY ; do
+        [ -z "$ENTRY" ] && continue
+        case "$ENTRY" in
+          "${TOP_FILE}"|"${TOP_FILE}/"|"${TOP_FILE}/"*) ;;
+          *)
+            abort_state "appdata" "$STARTED" "$TOTAL" "Archive has unexpected content: ${ARCHIVE}"
+            exit 1
+          ;;
+        esac
+      done <<< "$ENTRIES"
+
+      log_line "appdata" "Verified ${ARCHIVE} (top level: ${TOP_FILE})"
+    done
+
+    CURRENT=0
+    for ARCHIVE in "${ARCHIVES[@]}" ; do
+      TOP_FILE="${ARCHIVE%.tar.gz}"
+      TOP_FILE="${TOP_FILE%.tar}"
+      CURRENT=$((CURRENT + 1))
+      write_state "appdata" "$(state_json "running" "$DONE" "$CURRENT" "$TOTAL" "$ARCHIVE" "$ERRORS" "$STARTED" "")"
+
+      local FILE="${BASE_DIR}/${ARCHIVE}"
+      local TARGET="${SOURCE}/${TOP_FILE}"
+
+      if is_mount_point "$TARGET" ; then
+        ERRORS=$(jq -cn --argjson e "$ERRORS" --arg m "${TOP_FILE} is a mount point, skipped" '$e + [$m]')
+        log_line "appdata" "SKIPPED ${TOP_FILE}: is a mount point"
+        continue
+      fi
+
+      if [ ! -d "$TARGET" ] ; then
+        log_line "appdata" "Target ${TOP_FILE} does not exist yet"
+      elif [ "$KEEP_OLD" = "true" ] ; then
+        mv "$TARGET" "${TARGET}.restore-old-${TIMESTAMP}" 2>/dev/null
+        log_line "appdata" "Kept old directory as ${TOP_FILE}.restore-old-${TIMESTAMP}"
+      else
+        log_line "appdata" "Deleting ${TARGET}"
+        rm -rf "$TARGET"
+      fi
+
+      log_line "appdata" "Extracting ${ARCHIVE} to ${SOURCE}"
+      local ARCHIVE_COUNT=0
+      tar -xvf "$FILE" -C "$SOURCE" 2>/dev/null | while IFS= read -r TAR_LINE ; do
+        ARCHIVE_COUNT=$((ARCHIVE_COUNT + 1))
+        if [ $((ARCHIVE_COUNT % 200)) -eq 0 ] ; then
+          log_line "appdata" "  ${ARCHIVE}: ${ARCHIVE_COUNT} files extracted"
+        fi
+      done
+
+      if [ "${PIPESTATUS[0]}" -eq 0 ] ; then
+        DONE=$((DONE + 1))
+        log_line "appdata" "Restored ${TOP_FILE}"
+      else
+        ERRORS=$(jq -cn --argjson e "$ERRORS" --arg m "Restore failed for: ${TOP_FILE}" '$e + [$m]')
+        log_line "appdata" "Restore FAILED: ${ARCHIVE}"
+      fi
+    done
+
+    local STATUS="success"
+    if [ "$DONE" -eq 0 ] ; then
+      STATUS="failed"
+    elif [ "$DONE" -lt "$TOTAL" ] || [ "$ERRORS" != "[]" ] ; then
+      STATUS="partial"
+    fi
+    log_line "appdata" "Finished: ${DONE}/${TOTAL} archives restored (${STATUS})"
+    write_state "appdata" "$(state_json "$STATUS" "$DONE" "$TOTAL" "$TOTAL" "" "$ERRORS" "$STARTED" "$(date +%FT%T)")"
+  ) &
+  sleep 1
+}
+
+# Libvirt restore function
+run_restore_libvirt() {
+  local DEST="$1"
+  local KEEP_OLD="$2"
+  shift 2
+  local ARCHIVES=("$@")
+
+  if [ "${#ARCHIVES[@]}" -ne 1 ] ; then
+    echo '{"error": "Exactly one libvirt archive must be selected"}'
+    return 1
+  fi
+
+  # Abort before backgrounding when a restore is already running or a backup would conflict
+  if ! create_lock "libvirt" ; then
+    echo '{"error": "Libvirt restore already running"}'
+    return 1
+  fi
+  rm -f "$(get_pid_file "libvirt")"
+  trap - EXIT
+
+  if backup_is_running ; then
+    echo '{"error": "A mos-backup backup is running, wait for it to finish"}'
+    return 1
+  fi
+
+  local EXPECTED_DEST=$(jq -r '.libvirt.destination // empty' "$BACKUP_PLG_DIR/settings.json")
+  if [ -z "$DEST" ] || [ "$DEST" != "$EXPECTED_DEST" ] ; then
+    echo '{"error": "Restore destination does not match mos-backup settings"}'
+    return 1
+  fi
+
+  local SOURCE=$(jq -r '.directory // empty' /boot/config/vm.json 2>/dev/null)
+  # /etc/libvirt is only the bind mount while libvirtd is running
+  if [ -z "$SOURCE" ] ; then
+    echo '{"error": "VM libvirt directory is not configured"}'
+    return 1
+  fi
+
+  (
+    if ! create_lock "libvirt" ; then
+      exit 1
+    fi
+
+    local TIMESTAMP=$(date +%Y-%m-%d_%H-%M-%S)
+    local STARTED=$(date +%FT%T)
+    local TOTAL=${#ARCHIVES[@]}
+    local DONE=0
+    local CURRENT=0
+    local ERRORS="[]"
+    local ARCHIVE
+
+    write_state "libvirt" "$(state_json "running" 0 0 "$TOTAL" "" "[]" "$STARTED" "")"
+    : > "$(get_log_file "libvirt")"
+    log_line "libvirt" "Libvirt restore started: keep_old=${KEEP_OLD} archives=${TOTAL}"
+    log_line "libvirt" "Config source: ${SOURCE}"
+    log_line "libvirt" "Backup location: ${DEST}"
+
+    # Verify every archive before anything gets deleted
+    for ARCHIVE in "${ARCHIVES[@]}" ; do
+      CURRENT=$((CURRENT + 1))
+      write_state "libvirt" "$(state_json "running" "$DONE" "$CURRENT" "$TOTAL" "verify: ${ARCHIVE}" "$ERRORS" "$STARTED" "")"
+
+      if ! validate_archive_name "$ARCHIVE" ; then
+        abort_state "libvirt" "$STARTED" "$TOTAL" "Invalid archive name: ${ARCHIVE}"
+        exit 1
+      fi
+
+      case "$ARCHIVE" in
+        libvirt-backup-*.tar|libvirt-backup-*.tar.gz) ;;
+        *)
+          abort_state "libvirt" "$STARTED" "$TOTAL" "Invalid archive name: ${ARCHIVE}"
+          exit 1
+        ;;
+      esac
+
+      local FILE="${DEST}/${ARCHIVE}"
+      if [ ! -f "$FILE" ] ; then
+        abort_state "libvirt" "$STARTED" "$TOTAL" "Archive not found: ${ARCHIVE}"
+        exit 1
+      fi
+
+      if ! verify_archive "$FILE" ; then
+        abort_state "libvirt" "$STARTED" "$TOTAL" "Archive failed verification: ${ARCHIVE}"
+        exit 1
+      fi
+
+      log_line "libvirt" "Verified ${ARCHIVE}"
+    done
+
+    # Move the current configuration aside, only the XML configs are restored, not the VM disks
+    local OLD_DIR="${SOURCE}.restore-old-${TIMESTAMP}"
+    local MOVED=false
+    if [ -d "$SOURCE" ] ; then
+      mv "$SOURCE" "$OLD_DIR"
+      MOVED=true
+      log_line "libvirt" "Moved current config to ${OLD_DIR}"
+    fi
+    mkdir -p "$SOURCE"
+
+    DONE=0
+    CURRENT=0
+    for ARCHIVE in "${ARCHIVES[@]}" ; do
+      CURRENT=$((CURRENT + 1))
+      write_state "libvirt" "$(state_json "running" "$DONE" "$CURRENT" "$TOTAL" "$ARCHIVE" "$ERRORS" "$STARTED" "")"
+
+      log_line "libvirt" "Extracting ${ARCHIVE} to ${SOURCE}"
+      local ARCHIVE_COUNT=0
+      tar -xvf "${DEST}/${ARCHIVE}" -C "$SOURCE" 2>/dev/null | while IFS= read -r TAR_LINE ; do
+        ARCHIVE_COUNT=$((ARCHIVE_COUNT + 1))
+        if [ $((ARCHIVE_COUNT % 200)) -eq 0 ] ; then
+          log_line "libvirt" "  ${ARCHIVE}: ${ARCHIVE_COUNT} files extracted"
+        fi
+      done
+
+      if [ "${PIPESTATUS[0]}" -eq 0 ] ; then
+        DONE=$((DONE + 1))
+        log_line "libvirt" "Restored ${ARCHIVE}"
+      else
+        ERRORS=$(jq -cn --argjson e "$ERRORS" --arg m "Restore failed for: ${ARCHIVE}" '$e + [$m]')
+        log_line "libvirt" "Restore FAILED: ${ARCHIVE}"
+      fi
+    done
+
+    if [ "$MOVED" = true ] ; then
+      if [ "$DONE" -eq "$TOTAL" ] && [ "$KEEP_OLD" != "true" ] ; then
+        log_line "libvirt" "Deleting old config ${OLD_DIR}"
+        rm -rf "$OLD_DIR"
+      else
+        ERRORS=$(jq -cn --argjson e "$ERRORS" --arg m "Old libvirt config kept at: ${OLD_DIR}" '$e + [$m]')
+        log_line "libvirt" "Old libvirt config kept at ${OLD_DIR}"
+      fi
+    fi
+
+    local STATUS="success"
+    if [ "$DONE" -eq 0 ] ; then
+      STATUS="failed"
+    elif [ "$DONE" -lt "$TOTAL" ] ; then
+      STATUS="partial"
+    fi
+    log_line "libvirt" "Finished: ${DONE}/${TOTAL} archives restored (${STATUS})"
+    write_state "libvirt" "$(state_json "$STATUS" "$DONE" "$TOTAL" "$TOTAL" "" "$ERRORS" "$STARTED" "$(date +%FT%T)")"
+  ) &
+  sleep 1
+}
+
+uninstall() {
+  rm -f "/var/run/mos-backup-restore-appdata.pid" "/var/run/mos-backup-restore-libvirt.pid" \
+    "/var/run/mos-backup-restore-appdata.state" "/var/run/mos-backup-restore-libvirt.state" \
+    "/var/run/mos-backup-restore-appdata.log" "/var/run/mos-backup-restore-libvirt.log"
+}
