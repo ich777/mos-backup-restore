@@ -14,7 +14,7 @@ required to integrate backup restore functionality into MOS.
 
 ## Build & Automation
 
-This repository includes a **Gitea Actions workflow** used to build and package
+This repository includes a **GitHub Actions workflow** used to build and package
 the plugin for MOS.
 
 The build process is fully automated and produces artifacts that can be
